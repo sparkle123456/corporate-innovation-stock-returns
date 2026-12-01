@@ -1,0 +1,1279 @@
+---
+title: "**Corporate Innovation and Future Stock Returns**"
+subtitle: "ACCT 3112 Accounting Data Management and Analytics"
+author: |
+  Han Shizan 3036263426\
+  Zhou Xuyang 3036263438\
+  Zhang Yifan 3036127385
+date: "29 November 2026"
+classoption: titlepage
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    keep_tex: true
+    latex_engine: xelatex
+geometry: margin=0.8in
+fontsize: 12pt
+urlcolor: blue
+linkcolor: black
+toccolor: black
+header-includes:
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{dcolumn}
+  - \usepackage{microtype}
+  - \usepackage{caption}
+  - \usepackage{setspace}
+  - \onehalfspacing
+  - \captionsetup{font=small,labelfont=bf}
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.pos = "H",
+  fig.width = 6.8,
+  fig.height = 4.0,
+  out.width = "95%",
+  dev = "pdf"
+)
+
+library(tidyverse)
+library(lubridate)
+library(broom)
+library(knitr)
+library(kableExtra)
+library(stargazer)
+
+options(dplyr.summarise.inform = FALSE)
+theme_set(theme_bw(base_size = 11))
+data_dir <- "/Users/hanshizan/Desktop/HKU/ACCT3112/GP/data"
+```
+
+\newpage
+
+```{r include=FALSE}
+patent_raw <- bind_rows(
+  readRDS(file.path(data_dir, "patents_meta_2011.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2012.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2013.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2014.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2015.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2016.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2017.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2018.rds")),
+  readRDS(file.path(data_dir, "patents_meta_2019.rds"))
+)
+
+patent_link <- readRDS(
+  file.path(data_dir, "patent_gvkey_links.rds")
+)
+
+patent_link <- patent_link %>%
+  filter(initial_assign == "Y") %>%
+  mutate(
+    pat_id = sub("^0+", "", trimws(patnum)),
+    gvkey = str_pad(trimws(gvkey), 6, pad = "0")
+  ) %>%
+  filter(!is.na(pat_id), !is.na(gvkey)) %>%
+  distinct(pat_id, gvkey)
+
+# Identify patents linked to more than one company
+link_count <- patent_link %>%
+  count(pat_id, name = "firms")
+
+links_all <- nrow(link_count)
+links_many <- sum(link_count$firms > 1)
+
+# Keep one unambiguous company for each patent
+one_link <- link_count %>%
+  filter(firms == 1) %>%
+  select(pat_id)
+
+patent_link <- patent_link %>%
+  inner_join(one_link, by = "pat_id")
+
+# Count each utility patent only once
+patent <- patent_raw %>%
+  filter(ptype == "utility") %>%
+  mutate(pat_id = sub("^0+", "", trimws(patnum))) %>%
+  select(pat_id, grantdate) %>%
+  distinct()
+
+patent_total <- nrow(patent)
+
+patent_match <- patent %>%
+  inner_join(patent_link, by = "pat_id") %>%
+  mutate(year = year(grantdate))
+
+patent_matched <- nrow(patent_match)
+
+patent_year <- patent_match %>%
+  group_by(gvkey, year) %>%
+  summarize(patents = n_distinct(pat_id)) %>%
+  ungroup()
+
+rm(patent_raw, patent, patent_link, patent_match)
+```
+
+```{r, include=FALSE}
+comp <- readRDS(
+  file.path(data_dir, "compustat_funda_2004_2021.rds")
+)
+
+company <- readRDS(
+  file.path(data_dir, "compustat_company.rds")
+)
+
+comp_rows <- nrow(comp)
+
+company <- company %>%
+  transmute(
+    gvkey = str_pad(gvkey, 6, pad = "0"),
+    country = fic,
+    sic = as.integer(sic)
+  )
+
+comp <- comp %>%
+  mutate(gvkey = str_pad(gvkey, 6, pad = "0")) %>%
+  left_join(company, by = "gvkey")
+
+fin_dups <- comp %>%
+  count(gvkey, datadate) %>%
+  filter(n > 1)
+
+fin <- comp %>%
+  filter(
+    indfmt == "INDL",
+    datafmt == "STD",
+    consol == "C",
+    popsrc == "D",
+    country == "USA",
+    curcd == "USD",
+    at > 0,
+    !is.na(sic)
+  ) %>%
+  filter(
+    !(sic >= 6000 & sic <= 6999),
+    !(sic >= 4900 & sic <= 4999)
+  )
+
+# Use the actual statement date to find the calendar year
+fin <- fin %>%
+  mutate(fin_year = year(datadate)) %>%
+  arrange(gvkey, fin_year, desc(datadate), desc(fyear)) %>%
+  group_by(gvkey, fin_year) %>%
+  slice(1) %>%
+  ungroup()
+
+fin_rows <- nrow(fin)
+negative_rd <- sum(fin$xrd < 0, na.rm = TRUE)
+
+# Leave missing R&D missing and remove invalid negative R&D
+fin <- fin %>%
+  mutate(
+    xrd = ifelse(xrd < 0, NA, xrd),
+    rd_assets = xrd / at,
+    assets = at,
+    roa = ib / at,
+    lev = (dltt + dlc) / at,
+    industry = sic %/% 100
+  )
+
+fin <- fin %>%
+  mutate(
+    pref = case_when(
+      !is.na(pstkrv) ~ pstkrv,
+      !is.na(pstkl) ~ pstkl,
+      !is.na(pstk) ~ pstk,
+      TRUE ~ 0
+    ),
+    equity = case_when(
+      !is.na(seq) ~ seq,
+      !is.na(ceq) ~ ceq + replace_na(pstk, 0),
+      TRUE ~ at - lt
+    ),
+    book_equity = equity + replace_na(txditc, 0) - pref
+  )
+
+# Match prior financial statements to the later patent grant year
+input_all <- fin %>%
+  mutate(year = fin_year + 1) %>%
+  filter(year >= 2011, year <= 2019) %>%
+  left_join(patent_year, by = c("gvkey", "year")) %>%
+  mutate(
+    patents = replace_na(patents, 0L)
+  )
+
+input_complete <- input_all %>%
+  drop_na(patents, xrd, assets, roa, lev, industry) %>%
+  filter(
+    is.finite(patents),
+    is.finite(xrd),
+    is.finite(assets),
+    is.finite(roa),
+    is.finite(lev)
+  )
+
+# Remove the lowest and highest 2.5 percent of the continuous variables
+q_patents <- quantile(input_complete$patents, c(0.025, 0.975))
+q_xrd <- quantile(input_complete$xrd, c(0.025, 0.975))
+q_assets <- quantile(input_complete$assets, c(0.025, 0.975))
+q_roa <- quantile(input_complete$roa, c(0.025, 0.975))
+q_lev <- quantile(input_complete$lev, c(0.025, 0.975))
+
+input <- input_complete %>%
+  filter(
+    patents >= q_patents[1], patents <= q_patents[2],
+    xrd >= q_xrd[1], xrd <= q_xrd[2],
+    assets >= q_assets[1], assets <= q_assets[2],
+    roa >= q_roa[1], roa <= q_roa[2],
+    lev >= q_lev[1], lev <= q_lev[2]
+  )
+```
+
+```{r, include=FALSE}
+stock <- bind_rows(
+  readRDS(file.path(data_dir, "crsp_msf_2011.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2012.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2013.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2014.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2015.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2016.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2017.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2018.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2019.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2020.rds")),
+  readRDS(file.path(data_dir, "crsp_msf_2021.rds"))
+)
+
+stock <- stock %>%
+  transmute(
+    permno,
+    date,
+    month_id = year(date) * 12 + month(date),
+    ret = as.numeric(ret),
+    prc = as.numeric(prc),
+    market_value = abs(prc) * shrout
+  )
+
+# Read the CRSP value-weighted market return
+market <- readRDS(
+  file.path(data_dir, "crsp_msi_2004_2022.rds")
+) %>%
+  transmute(
+    month_id = year(date) * 12 + month(date),
+    market_ret = as.numeric(vwretd)
+  )
+
+stock_dups <- stock %>%
+  count(permno, month_id) %>%
+  filter(n > 1)
+
+# Read terminal returns so that delisted stocks are not ignored
+delist <- readRDS(
+  file.path(data_dir, "crsp_msedelist_2004_2022.rds")
+)
+
+delist <- delist %>%
+  mutate(month_id = year(dlstdt) * 12 + month(dlstdt)) %>%
+  filter(month_id >= 2011 * 12 + 1, month_id <= 2021 * 12 + 12)
+
+delist_dups <- delist %>%
+  count(permno, month_id) %>%
+  filter(n > 1)
+
+delist <- delist %>%
+  mutate(
+    partial = !is.na(dlamt) & dlamt != 0 &
+      !is.na(dlpdt) & dlpdt <= dlstdt,
+    dlret = ifelse(dlret < -1, NA, as.numeric(dlret))
+  ) %>%
+  select(permno, month_id, dlstdt, dlret, partial)
+
+stock <- stock %>%
+  full_join(delist, by = c("permno", "month_id")) %>%
+  mutate(
+    ret = ifelse(ret < -1, NA, ret),
+    total_ret = case_when(
+      !is.na(dlret) & partial ~ dlret,
+      !is.na(dlret) ~ (1 + replace_na(ret, 0)) * (1 + dlret) - 1,
+      TRUE ~ ret
+    )
+  )
+
+
+# Read the company-security link and historical stock names
+ccm <- readRDS(file.path(data_dir, "ccm_linktable.rds"))
+names <- readRDS(
+  file.path(data_dir, "crsp_msenames_2004_2022.rds")
+)
+
+ccm <- ccm %>%
+  mutate(gvkey = str_pad(gvkey, 6, pad = "0")) %>%
+  filter(
+    linktype %in% c("LC", "LU"),
+    linkprim %in% c("P", "C"),
+    !is.na(lpermno)
+  ) %>%
+  rename(permno = lpermno) %>%
+  select(gvkey, permno, linkdt, linkenddt, linkprim)
+
+names <- names %>%
+  select(permno, namedt, nameendt, shrcd, exchcd, siccd, comnam)
+
+signal <- fin %>%
+  filter(fin_year >= 2011, fin_year <= 2019) %>%
+  mutate(
+    year = fin_year,
+    form_year = year + 1,
+    form_date = as.Date(paste0(form_year, "-06-30")),
+    form_month = form_year * 12 + 6
+  ) %>%
+  left_join(patent_year, by = c("gvkey", "year")) %>%
+  mutate(
+    patents = replace_na(patents, 0L)
+  )
+
+june_stock <- stock %>%
+  filter(month(date) == 6) %>%
+  select(permno, form_month = month_id, june_value = market_value)
+
+# Keep the link and name records valid at the formation date
+june <- signal %>%
+  inner_join(ccm, by = "gvkey") %>%
+  filter(
+    is.na(linkdt) | linkdt <= form_date,
+    is.na(linkenddt) | linkenddt >= form_date
+  ) %>%
+  inner_join(june_stock, by = c("permno", "form_month")) %>%
+  inner_join(names, by = "permno") %>%
+  filter(
+    is.na(namedt) | namedt <= form_date,
+    is.na(nameendt) | nameendt >= form_date,
+    shrcd %in% c(10, 11),
+    exchcd %in% c(1, 2, 3),
+    june_value > 0
+  )
+
+june <- june %>%
+  mutate(priority = ifelse(linkprim == "P", 1, 2)) %>%
+  arrange(gvkey, year, priority, desc(june_value), permno) %>%
+  group_by(gvkey, year) %>%
+  slice(1) %>%
+  ungroup()
+
+# Match the December market value for the book-to-market ratio
+dec_stock <- stock %>%
+  filter(month(date) == 12) %>%
+  transmute(
+    permno,
+    year = year(date),
+    dec_value = market_value
+  )
+
+june <- june %>%
+  left_join(dec_stock, by = c("permno", "year")) %>%
+  mutate(
+    size = june_value / 1000,
+    bm = ifelse(
+      book_equity > 0 & dec_value > 0,
+      book_equity * 1000 / dec_value,
+      NA
+    ),
+    industry = ifelse(is.na(siccd), industry, siccd %/% 100)
+  ) %>%
+  filter(
+    !(industry >= 60 & industry <= 69),
+    industry != 49
+  ) %>%
+  mutate(id = row_number())
+
+```
+
+```{r, include=FALSE}
+terminal <- june %>%
+  select(id, permno, form_month) %>%
+  inner_join(
+    delist %>% select(permno, end_month = month_id, end_ret = dlret),
+    by = "permno"
+  ) %>%
+  filter(end_month > form_month, end_month <= form_month + 12) %>%
+  arrange(id, end_month) %>%
+  group_by(id) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(id, end_month, end_ret)
+
+june <- june %>%
+  left_join(terminal, by = "id")
+
+# Create the twelve calendar months after each formation date
+future <- expand.grid(id = june$id, offset = 1:12)
+
+future <- future %>%
+  left_join(
+    june %>% select(id, permno, form_month, end_month, end_ret),
+    by = "id"
+  ) %>%
+  mutate(month_id = form_month + offset) %>%
+  left_join(
+    stock %>% select(permno, month_id, total_ret),
+    by = c("permno", "month_id")
+  ) %>%
+  left_join(market, by = "month_id")
+
+# Hold observable delisting proceeds as cash for the remaining months
+future <- future %>%
+  mutate(
+    hold_ret = case_when(
+      !is.na(end_month) & month_id > end_month ~ 0,
+      !is.na(end_month) & month_id == end_month &
+        is.na(end_ret) ~ NA_real_,
+      TRUE ~ total_ret
+    )
+  )
+
+future_return <- future %>%
+  group_by(id) %>%
+  summarize(
+    ret12 = prod(1 + hold_ret) - 1,
+    market12 = prod(1 + market_ret) - 1,
+    market_adjusted = ret12 - market12,
+    missing_months = sum(is.na(hold_ret)),
+    missing_market = sum(is.na(market_ret)),
+    delisted = any(!is.na(end_month))
+  ) %>%
+  ungroup()
+
+# Measure past returns before June formation
+past <- expand.grid(id = june$id, offset = -11:-1)
+
+past <- past %>%
+  left_join(
+    june %>% select(id, permno, form_month),
+    by = "id"
+  ) %>%
+  mutate(month_id = form_month + offset) %>%
+  left_join(
+    stock %>% select(permno, month_id, total_ret),
+    by = c("permno", "month_id")
+  )
+
+past_return <- past %>%
+  group_by(id) %>%
+  summarize(momentum = prod(1 + total_ret) - 1) %>%
+  ungroup()
+
+return_all <- june %>%
+  left_join(future_return, by = "id") %>%
+  left_join(past_return, by = "id")
+
+# Create the complete H2 estimation sample
+returns_complete <- return_all %>%
+  drop_na(
+    patents, rd_assets, size, bm, roa, lev,
+    momentum, market_adjusted, industry
+  ) %>%
+  filter(
+    missing_months == 0,
+    missing_market == 0,
+    is.finite(patents),
+    is.finite(rd_assets),
+    is.finite(size),
+    is.finite(bm),
+    is.finite(roa),
+    is.finite(lev),
+    is.finite(momentum),
+    is.finite(market_adjusted)
+  )
+
+# Remove the lowest and highest 2.5 percent of the continuous variables
+q_ret_patents <- quantile(returns_complete$patents, c(0.025, 0.975))
+q_rd_assets <- quantile(returns_complete$rd_assets, c(0.025, 0.975))
+q_size <- quantile(returns_complete$size, c(0.025, 0.975))
+q_bm <- quantile(returns_complete$bm, c(0.025, 0.975))
+q_ret_roa <- quantile(returns_complete$roa, c(0.025, 0.975))
+q_ret_lev <- quantile(returns_complete$lev, c(0.025, 0.975))
+q_momentum <- quantile(returns_complete$momentum, c(0.025, 0.975))
+q_market_adjusted <- quantile(
+  returns_complete$market_adjusted,
+  c(0.025, 0.975)
+)
+
+returns <- returns_complete %>%
+  filter(
+    patents >= q_ret_patents[1], patents <= q_ret_patents[2],
+    rd_assets >= q_rd_assets[1], rd_assets <= q_rd_assets[2],
+    size >= q_size[1], size <= q_size[2],
+    bm >= q_bm[1], bm <= q_bm[2],
+    roa >= q_ret_roa[1], roa <= q_ret_roa[2],
+    lev >= q_ret_lev[1], lev <= q_ret_lev[2],
+    momentum >= q_momentum[1], momentum <= q_momentum[2],
+    market_adjusted >= q_market_adjusted[1],
+    market_adjusted <= q_market_adjusted[2]
+  )
+
+```
+
+```{r, include=FALSE}
+# Estimate the input-output relationship using classroom OLS
+rd1 <- lm(
+  patents ~ xrd + factor(year) + factor(industry),
+  data = input
+)
+
+rd2 <- lm(
+  patents ~ xrd + assets + roa + lev +
+    factor(year) + factor(industry),
+  data = input
+)
+
+ret1 <- lm(
+  market_adjusted ~ patents + factor(year) + factor(industry),
+  data = returns
+)
+
+ret2 <- lm(
+  market_adjusted ~ patents + rd_assets +
+    factor(year) + factor(industry),
+  data = returns
+)
+
+ret3 <- lm(
+  market_adjusted ~ patents + rd_assets + size + bm + roa + lev + momentum +
+    factor(year) + factor(industry),
+  data = returns
+)
+
+# Collect the estimated results for tables and written interpretation
+rd_result <- tidy(rd2, conf.int = TRUE)
+ret_result <- tidy(ret3, conf.int = TRUE)
+
+rd_beta <- rd_result %>% filter(term == "xrd")
+pat_beta <- ret_result %>% filter(term == "patents")
+rd_ret_beta <- ret_result %>% filter(term == "rd_assets")
+
+rd_patent_change <- coef(rd2)["xrd"] * 10
+pat_change <- coef(ret3)["patents"] * 10 * 100
+rd_return_change <- coef(ret3)["rd_assets"] * 0.10 * 100
+
+```
+
+```{r, include=FALSE}
+input_flow <- tibble(
+  Step = c(
+    "Eligible prior-year company records",
+    "Missing, invalid, or extreme observations",
+    "Final R&D-patent sample"
+  ),
+  Observations = c(
+    nrow(input_all),
+    nrow(input_all) - nrow(input),
+    nrow(input)
+  )
+)
+
+complete_return_n <- return_all %>%
+  filter(
+    missing_months == 0,
+    missing_market == 0
+  ) %>%
+  nrow()
+
+return_flow <- tibble(
+  Step = c(
+    "Eligible signal-year company records",
+    "No eligible common-stock match",
+    "Matched company-year records",
+    "Incomplete future-return windows",
+    "Missing or invalid regression variables",
+    "Extreme observations across model variables",
+    "Final stock-return sample"
+  ),
+  Observations = c(
+    nrow(signal),
+    nrow(signal) - nrow(return_all),
+    nrow(return_all),
+    nrow(return_all) - complete_return_n,
+    complete_return_n - nrow(returns_complete),
+    nrow(returns_complete) - nrow(returns),
+    nrow(returns)
+  )
+)
+
+# Describe the final samples by patent signal year
+input_year <- input %>%
+  group_by(year) %>%
+  summarize(Input = n()) %>%
+  ungroup()
+
+sample_year <- returns %>%
+  group_by(year) %>%
+  summarize(
+    Return = n(),
+    Firms = n_distinct(gvkey),
+    Patents = mean(patents),
+    Adjusted = mean(market_adjusted) * 100
+  ) %>%
+  ungroup() %>%
+  left_join(input_year, by = "year") %>%
+  select(year, Input, Return, Firms, Patents, Adjusted)
+
+# Summarize variables without altering the observed values
+input_long <- input %>%
+  select(patents, xrd, assets, roa, lev) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value")
+
+input_stats <- input_long %>%
+  group_by(Variable) %>%
+  summarize(
+    Mean = mean(Value),
+    SD = sd(Value),
+    P25 = quantile(Value, 0.25),
+    Median = median(Value),
+    P75 = quantile(Value, 0.75)
+  ) %>%
+  ungroup()
+
+return_long <- returns %>%
+  select(
+    patents, rd_assets, size, bm, roa, lev,
+    momentum, market_adjusted
+  ) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value")
+
+return_stats <- return_long %>%
+  group_by(Variable) %>%
+  summarize(
+    Mean = mean(Value),
+    SD = sd(Value),
+    P25 = quantile(Value, 0.25),
+    Median = median(Value),
+    P75 = quantile(Value, 0.75)
+  ) %>%
+  ungroup()
+
+# Compare company-years with zero patents and at least one patent
+patent_binary_data <- returns %>%
+  mutate(
+    patent_firm = ifelse(patents > 0, 1, 0),
+    Group = ifelse(patent_firm == 1, "At least one patent", "Zero patents")
+  )
+
+patent_binary <- patent_binary_data %>%
+  group_by(Group) %>%
+  summarize(
+    Observations = n(),
+    `Mean patents` = mean(patents),
+    `Median patents` = median(patents),
+    `Mean market-adjusted return (%)` = mean(market_adjusted) * 100,
+    `Median market-adjusted return (%)` = median(market_adjusted) * 100,
+    `SD market-adjusted return (%)` = sd(market_adjusted) * 100
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Group = factor(Group, levels = c("Zero patents", "At least one patent"))
+  ) %>%
+  arrange(Group)
+
+patent_binary_test <- t.test(
+  market_adjusted ~ patent_firm,
+  data = patent_binary_data
+)
+
+patent_binary_difference <-
+  patent_binary$`Mean market-adjusted return (%)`[
+    patent_binary$Group == "At least one patent"
+  ] -
+  patent_binary$`Mean market-adjusted return (%)`[
+    patent_binary$Group == "Zero patents"
+  ]
+
+# Create annual low, middle, and high patent groups among patenting firms
+patent_three_data <- returns %>%
+  filter(patents > 0) %>%
+  group_by(year) %>%
+  mutate(
+    patent_rank = percent_rank(patents),
+    patent_group = case_when(
+      patent_rank <= 0.10 ~ "Bottom 10%",
+      patent_rank >= 0.90 ~ "Top 10%",
+      TRUE ~ "Middle 80%"
+    )
+  ) %>%
+  ungroup()
+
+patent_three <- patent_three_data %>%
+  group_by(patent_group) %>%
+  summarize(
+    Observations = n(),
+    `Mean patents` = mean(patents),
+    `Median patents` = median(patents),
+    `Mean market-adjusted return (%)` = mean(market_adjusted) * 100,
+    `Median market-adjusted return (%)` = median(market_adjusted) * 100,
+    `SD market-adjusted return (%)` = sd(market_adjusted) * 100
+  ) %>%
+  ungroup() %>%
+  mutate(
+    patent_group = factor(
+      patent_group,
+      levels = c("Bottom 10%", "Middle 80%", "Top 10%")
+    )
+  ) %>%
+  arrange(patent_group)
+
+patent_three_test <- t.test(
+  market_adjusted ~ patent_group,
+  data = patent_three_data %>%
+    filter(patent_group %in% c("Bottom 10%", "Top 10%")) %>%
+    mutate(
+      patent_group = droplevels(
+        factor(patent_group, levels = c("Bottom 10%", "Top 10%"))
+      )
+    )
+)
+
+patent_three_difference <-
+  patent_three$`Mean market-adjusted return (%)`[
+    patent_three$patent_group == "Top 10%"
+  ] -
+  patent_three$`Mean market-adjusted return (%)`[
+    patent_three$patent_group == "Bottom 10%"
+  ]
+
+# Collect the main coefficients and their ordinary OLS intervals
+main_result <- bind_rows(
+  rd_beta %>% mutate(Relationship = "Prior R&D and patents"),
+  pat_beta %>% mutate(Relationship = "Patents and future returns"),
+  rd_ret_beta %>% mutate(Relationship = "R&D intensity and future returns")
+) %>%
+  mutate(
+    p = ifelse(p.value < 0.001, "<0.001", sprintf("%.3f", p.value))
+  ) %>%
+  select(Relationship, estimate, conf.low, conf.high, p)
+
+# Prepare residuals and fitted values without additional models
+rd_diag <- tibble(fitted = fitted(rd2), residual = resid(rd2))
+ret_diag <- tibble(fitted = fitted(ret3), residual = resid(ret3))
+
+# Prepare the H2 patent coefficients for one confidence-interval figure
+coefficient_plot <- bind_rows(
+  tidy(ret1, conf.int = TRUE) %>% mutate(Model = "Year and industry"),
+  tidy(ret2, conf.int = TRUE) %>% mutate(Model = "Add R&D intensity"),
+  tidy(ret3, conf.int = TRUE) %>% mutate(Model = "Full controls")
+) %>%
+  filter(term == "patents") %>%
+  select(Model, estimate, conf.low, conf.high)
+```
+
+\newpage
+
+# Introduction
+
+Firms disclose how much they spend on research and development (R&D), but the amount spent gives investors only a partial picture of what that investment produces (Chan et al., 2001). Two firms with comparable R&D expenditures can create very different technologies and produce different number of patents (Cohen et al., 2013). A measure of innovation output that can be observed is the number of utility patents granted. (Griliches, 1990) When comparing them to R&D expenditure, it is possible to question whether companies that spend more on R&D get patents that are more relevant to future stock returns, and whether patents include information beyond what is included in R&D expenditure and company characteristics. 
+
+Previous studies correlate R&D investment with patenting activity, and have demonstrated that firms with identical R&D investments can be expected to produce different levels of innovation (Cohen et al. 2013; Hall et al. 1986). Capital-market studies investigate the valuation of R&D investment by investors, and the results show a relation between the value of R&D spending and expected future stock returns (Chan et al., 2001; Hirshleifer et al., 2013, 2018). In this context, we build upon these studies and explore R&D expenditure and patent counts as two different proxies of innovation output and input.
+
+We combine WRDS U.S. patent records, Compustat financial data and CRSP stock returns to use the patent granting year from 2011 to 2019. Let's ask two questions. 
+
+1. In the next calendar year, is higher R&D expenditure related to the granting of more utility patents? 
+2. After controlling the intensity of research and development and company characteristics, is the higher number of patents related to the subsequent 12-month market-adjusted stock return? 
+
+We use U.S. patent records from WRDS, financial data from Compustat, and stock returns from CRSP to study corporate innovation and subsequent stock performance. Companies that spend more on research and development tend to get more utility patents in the next calendar year, even considering the characteristics of the company. After considering the intensity of research and development and the characteristics of the company, companies that have obtained more patents also tend to get higher returns on market adjustment in the next 12 months. Overall, these findings show that patent records supplement financial data when evaluating the company's innovative activities and subsequent stock performance.
+
+# Research Design, Data, and Methods
+
+## Hypotheses
+
+R&D spending is used for experimentation and development of new products, processes and technologies. Companies that invest more resources in these activities will have more inventions to come up with for patenting. As a reference, we employ the following calendar year as a standard time period for measuring subsequent patent output because a patent grant is likely to represent research that took place over several years.
+
+Patent grants can provide insights into a company's technology expertise and future potential for expansion. Gradual incorporation of this information may lead to more patented firms posting higher subsequent market-adjusted returns. By controlling for the R&D intensity and firm characteristics, we can investigate whether patent counts have any relationship with returns after controlling for these factors. 
+
+We test on the following hypothesis:
+
+**H1:** Higher prior-year R&D spending is associated with more utility patent grants in the following calendar year.
+
+**H2:** A higher number of utility patent grants is associated with higher subsequent 12-month market-adjusted stock returns after controlling for R&D intensity and firm characteristics.
+
+## Sample selection
+
+The sample starts from an eligible Compustat company, not a company that has previously obtained a patent. We keep the US dollar statement and the positive total assets of the American company. Financial companies and utilities are excluded because their financial structure is different from that of other companies. 
+
+The annual patent record uses the left join to merge with Compustat. The annual number of patents obtained by companies without observed related patents is zero. Therefore, the sample includes the year of the patent and non-patent company. 
+
+If a company has more than one report in the same calendar year, we will keep the report of the latest date. The missing R&D is still missing, the reported zero R&D is still zero, and the negative R&D is considered invalid.
+
+The H1 sample requires complete prior financial data and subsequent patent output. The H2 sample also requires an eligible CRSP security and complete return and control-variable information.
+
+## Patent and security matching
+
+The patent data can contain several records for one patent. We first remove duplicate patent records. A patent that cannot be uniquely linked to one company is not assigned to any company. We then count distinct utility patents for each company and calendar grant year.
+
+Patent records are linked to Compustat companies, and the Compustat companies are then linked to valid CRSP securities. The stock must be an eligible common share with a valid record at the formation date.
+
+If more than one stock remains for a company, we first select the primary security. If several eligible securities still remain, we select the stock with the larger June market value. The final data contain one security for each company-year.
+
+## Patent and financial cleaning
+
+We keep the initial patent assignment and exclude patents linked to more than one company. The initial-assignment file contains 1,455,860 distinct patents, of which 13,077 have links to more than one company. The patent files contain 2,476,541 distinct utility patents. A total of 1,359,074 patents can be uniquely linked to Compustat companies.
+
+Financial statements are assigned to calendar years using the statement date. The original Compustat extract contains 203,130 records. After the eligibility rules and annual record selection, the financial data contain 78,626 company-calendar-year records
+
+## Final samples
+
+The two questions have different data requirements. The first needs prior financial information and patent output. The second one also needs eligible common stock and a complete return window. We will show the sample steps separately.
+
+The final R&D patent sample contains 20,652 observations from 4,023 companies.
+
+```{r}
+kable(
+  input_flow,
+  format = "latex",
+  longtable = FALSE,
+  booktabs = TRUE,
+  format.args = list(big.mark = ","),
+  caption = "Sample construction for the research-spending question"
+) %>%
+  kable_styling(latex_options = "hold_position", font_size = 9)
+```
+
+```{r}
+kable(
+  return_flow,
+  format = "latex",
+  longtable = FALSE,
+  booktabs = TRUE,
+  format.args = list(big.mark = ","),
+  caption = "Sample construction for the stock-return question"
+) %>%
+  kable_styling(latex_options = "hold_position", font_size = 9)
+```
+
+After the security match, the sample contains 24,356 company-year observations. Only 79 observations are removed because the future return window is incomplete. A further 9,828 observations are removed because the regression variables are incomplete. Missing R&D intensity is the largest source of this reduction. Missing book-to-market and past returns also reduce the sample. These missing-data categories can overlap.
+
+The complete variable sample contains 14,449 observations. Then apply the extreme value rule of 2.5% to eight continuous variables. If the observation is extreme for any of these variables, the observation results will be deleted. This step deleted 3,428 observations and left 11,021 observations in the final sample.
+
+The final sample contains a larger share of patenting company-years than the matched sample. The share rises from 48.5 percent to 62.4 percent, and the median patent count rises from zero to two. Median market value rises from about USD 670 million to USD 887 million. Median ROA also rises from 2.04 percent to 2.83 percent. The final sample therefore contains more patent-active firms and firms with more complete financial and return data.
+
+The final return sample contains 11,021 observations from 2,358 firms. The sample contains 586 holding windows with an observed delisting. The final sample includes company-years that meet the financial, security, and return-data requirements.
+
+## Timing of the variables
+
+For H1, R&D spending and the financial controls come from the calendar year before the patent grant year. Patent output is measured in the grant year. For H2, financial controls come from the patent signal year. The return sample is formed at the end of June in year $t+1$, and the future return window runs from July $t+1$ to June $t+2$.
+
+For example, patents granted in 2011 are matched with R&D spending from 2010. The 2011 patent signal is matched with the market-adjusted return from July 2012 to June 2013.
+
+## Variable Construction
+
+### Innovation and financial variables
+
+Patent output refers to the number of different utility patents related to a company in a calendar year. R&D expenditure and total assets are in millions of dollars. ROA is equal to the income before the special project divided by the total assets. Leverage is equal to long-term debt plus current debt divided by total assets.
+
+### Stock-return variables
+
+Company returns are compounded across the 12 holding months. If $r_{firm,m}$ is the company return in month $m$, the 12-month company return is
+
+\[
+R_{firm}=\prod_{m=1}^{12}(1+r_{firm,m})-1.
+\]
+
+The CRSP value-weighted market return is compounded over the same months:
+
+\[
+R_{market}=\prod_{m=1}^{12}(1+r_{market,m})-1.
+\]
+
+The main dependent variable is the market-adjusted return:
+
+\[
+MAR=R_{firm}-R_{market}.
+\]
+
+A value of 0.10 means that the company return exceeds the market return by 10 percentage points. Observable delisting returns are included in the company return so that delisted firms are not ignored.
+
+The H2 controls are R&D spending divided by total assets, company size, book-to-market, ROA, leverage, and past return. Year and industry enter the regressions as categories.
+
+## Extreme-value treatment
+
+Before estimating, we calculate the 2.5th and 97.5 percentients of each continuous model variable. Delete the observations below the 2.5th percentile or higher than the 97.5 percentile. This rule reduces the impact of extreme values. The lower limit patent is zero, so companies without patents will not be deleted by the closing rules.
+
+## Statistical analysis
+
+The analysis reports sample counts, descriptive statistics, ordinary least squares regressions, coefficient plots, and regression diagnostics. All regressions are estimated with `lm()`.
+
+H1 was tested with two models. The first is to check the previous R&D expenditure and the subsequent patent output, while controlling the year and industry. The second one is to add total assets, ROA and leverage. 
+
+H2 was tested on three models. The first to check the return of patent output and future market adjustment, while controlling the year and industry. The second one increases the intensity of research and development. The third is the size of the company, book market, ROA, leverage and past returns. 
+
+The two complementary groups compared and described the H2 sample. The first is to divide the company's year into zero patents and at least one patent. The second is the number of patents that keep the company's number of years positive, and rank them every year. Observations of the 10th percentiles or less form the bottom group, observations of the 90th percent or higher than the 90th percentibel constitute the top group, and the rest of the observations form the middle group. These tables report the sample size, the number of patents and the market-adjusted return. Welch double sample t-test compares two patent state groups, and compares the top and bottom patent groups.
+
+The tables report regression coefficients and ordinary OLS standard errors. The report also presents 95 percent confidence intervals. Statistical significance is evaluated at the 5 percent level.
+
+# Results
+
+## Sample and descriptive results
+
+```{r}
+kable(
+  sample_year,
+  col.names = c(
+    "Year", "Input N", "Return N", "Firms", "Mean patents",
+    "Market-adjusted return (%)"
+  ),
+  digits = c(0, 0, 0, 0, 1, 1),
+  booktabs = TRUE,
+  caption = "Final sample coverage by patent signal year"
+) %>%
+  kable_styling(latex_options = "hold_position", font_size = 9)
+```
+
+From 2011 to 2019, the R&D expenditure analysis (H1) included 2,159 to 2,404 annual company records each year. Each record represents a company in a certain year. Stock return analysis (H2) also requires stock return data and a full set of control variables. Consequently, the number of records included each year is relatively small, ranging between 1,041 and 1,335.
+
+The stock performance of the H2 sample also varies by year. Performance was weakest in 2017, with the sample companies underperforming the market by an average of 11.6 percentage points. While 2019 was the best-performing year, outperforming the market by an average of 10.9 percentage points.
+
+
+```{r, fig.height=3.4, fig.cap="Number of observations in the two final samples"}
+sample_year %>%
+  select(year, Input, Return) %>%
+  pivot_longer(c(Input, Return), names_to = "Sample", values_to = "N") %>%
+  ggplot(aes(x = year, y = N, color = Sample, linetype = Sample)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_color_manual(values = c("Input" = "#235789", "Return" = "#A23B3B")) +
+  labs(x = "Patent signal year", y = "Firm-year observations") +
+  theme(legend.position = "bottom")
+```
+
+Here both samples reached their maximum size in 2014, and their subsequent changes differed slightly. The sample size for H1 remained near its peak in 2015, subsequently falling to 2,159 in 2018, and remained largely stable in 2019. The sample size for H2 remained stable at approximately 1,175 from 2016 to 2018, before further decreasing to 1,041 in 2019. This shows that the difference in the number of samples between the two samples widened in the last year.
+
+## H1 descriptive results
+
+```{r}
+kable(
+  input_stats,
+  digits = 3,
+  booktabs = TRUE,
+  caption = "Descriptive statistics for the research-spending sample"
+) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+In the H1 sample, companies in the sample typically obtain only a small number of patents per year. The median is 1 item, and in about three-quarters of the firm-year observations, the company received 4 or fewer patents. A few companies obtained more patents in certain years, raising the average to 6.31.
+
+R&D expenditure also exhibits similar characteristics. R&D spending over the previous year averaged $36.5 million, while half of the recorded expenditures were below approximately $7.9 million. There is also significant variation in the financial condition of the sample companies. The average return on assets (ROA) was -35.7%, and the median was -1.9%, indicating that large negative ROA values had a large impact on the average. Besides, the average leverage ratio is 25.8%.
+
+
+```{r, fig.height=3.8, fig.cap="Distributions of the two innovation measures in the input sample"}
+input %>%
+  select(xrd, patents) %>%
+  pivot_longer(everything(), names_to = "Measure", values_to = "Value") %>%
+  mutate(
+    Measure = recode(
+      Measure,
+      xrd = "Prior R&D in USD millions",
+      patents = "Patent count"
+    )
+  ) %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(bins = 35, fill = "#235789", color = "white") +
+  facet_wrap(~ Measure, scales = "free_x", ncol = 2) +
+  labs(x = NULL, y = "Firm-year observations")
+```
+
+The most prominent feature in the left image is the zero patent record.  Of the 20,652 company annual records, 10,186 had zero patents in that year (49.3%). In other words, nearly half of the records in the sample correspond to situations where the company did not obtain a patent that year.
+
+The chart on the right shows that most firm-year observations is concentrated on the left side of the horizontal axis, with only a few reaching hundreds of millions of dollars. These high expenditures stretch the distribution to the right, which also explains why the average R&D expenditure in Table 4 is much higher than the median.
+
+## H1 regression results
+
+The H1 regressions use 20,652 company-year observations.
+
+```{r, fig.height=4.2, fig.cap="Prior research spending and later patent output before adding other controls"}
+ggplot(input, aes(x = xrd, y = patents)) +
+  geom_point(alpha = 0.10, size = 0.6, color = "grey40") +
+  geom_smooth(method = "lm", formula = y ~ x, color = "#235789") +
+  labs(
+    x = "Prior R&D in USD millions",
+    y = "Patent count"
+  )
+```
+
+Each point in the figure represents a company’s R&D expenditure in a given year and the number of patents it obtained the following year. Most of the points here are concentrated in the bottom left corner. This indicates that a more common scenario within the sample is one where R&D expenditure is low, and fewer patents obtained the following year. The blue fitted line slopes upward to the right, illustrating companies with higher R&D spending tend to obtain more patents in the following year across the entire sample.
+
+Still, the number of patents they obtained the following year can vary widely even if two companies have similar R&D expenditures, especially in the range where R&D spending is higher.
+
+
+```{r, results='asis'}
+stargazer(
+  rd1, rd2,
+  type = "latex",
+  header = FALSE,
+  title = "Prior research spending and later patent output",
+  label = "tab:rdmodels",
+  dep.var.labels = "Patent count",
+  column.labels = c("Year and industry", "Full controls"),
+  covariate.labels = c("Prior R\\&D", "Total assets", "ROA", "Leverage"),
+  omit = c("factor", "Constant"),
+  add.lines = list(c("Year categories", "Yes", "Yes"),
+                   c("Industry categories", "Yes", "Yes")),
+  omit.stat = c("f", "ser"),
+  digits = 3,
+  no.space = TRUE,
+  font.size = "small",
+  table.placement = "H",
+  notes = "Ordinary OLS standard errors are in parentheses.",
+  notes.append = TRUE
+)
+```
+
+After accounting for year and industry differences, the regression coefficient for the previous year's R&D expenditure is 0.122. The coefficient falls slightly to 0.116 when the model also controls for total assets, ROA, and leverage. It remains statistically significant (p < 0.001). According to the full model, all other things being equal, if the difference in R&D expenditures in the previous year is $10 million, the party with higher expenditures was associated with about 1.16 more patents on average in the following year. These additional controls raise the adjusted R² only slightly from 0.408 to 0.410.
+Both models support H1, which states that higher R&D investment is associated with more patent output in the following year.
+
+## H2 descriptive results
+
+```{r}
+kable(
+  return_stats,
+  digits = 3,
+  booktabs = TRUE,
+  caption = "Descriptive statistics for the stock-return sample"
+) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+From the above table, the median number of patents per sample company over a one-year period is only 2, while the mean is nearly 12. This indicates that a small number of companies with a high number of patents have pulled up the average. 
+
+Stock returns also varied widely. Over the 12-month holding period, firms underperformed the market by 1.3 percentage points on average. The median market-adjusted return was −4.7%, meaning that the stock lagged the market by at least 4.7 percentage points in half of the firm-years. 
+
+The subsequent analysis will further examine the extent to which the number of patents can explain such differences in returns.
+
+
+```{r, fig.height=3.5, fig.cap="Market-adjusted future returns by patent signal year"}
+ggplot(sample_year, aes(x = year, y = Adjusted)) +
+  geom_hline(yintercept = 0, color = "grey65", linetype = "dashed") +
+  geom_line(linewidth = 0.7, color = "#235789") +
+  geom_point(size = 2, color = "#235789") +
+  scale_x_continuous(breaks = 2011:2019) +
+  labs(x = "Patent signal year", y = "Following 12-month market-adjusted return (%)")
+```
+
+When grouped by the year in which patents were granted, the subsequent stock performance of the companies in each group shows no consistent upward or downward trend. For example, companies that obtained patents or were classified into the "zero-patent" group in 2017 underperformed the market by an average of 11.6 percentage points over the corresponding holding period. However, the companies in the 2019 sample outperformed the market by an average of 10.9 percentage points. Due to the large differences in market-adjusted returns in different years, subsequent regressions incorporated year control to reduce the impact of these annual differences on the relationship between patent counts and future market-adjusted returns.
+
+## H2 regression results
+
+The H2 regressions use 11,021 company-year observations. The coefficients use decimal return units. Standard errors in parentheses are the ordinary standard errors produced by `lm()`.
+
+```{r, results='asis'}
+stargazer(
+  ret1, ret2, ret3,
+  type = "latex",
+  header = FALSE,
+  title = "Patent output and future 12-month market-adjusted returns",
+  label = "tab:returnmodels",
+  dep.var.labels = "Market-adjusted return",
+  column.labels = c("Patents", "Add RD", "Full controls"),
+  covariate.labels = c(
+    "Patent count", "RD / assets", "Market value",
+    "Book-to-market", "ROA", "Leverage", "Past return"
+  ),
+  omit = c("factor", "Constant"),
+  add.lines = list(c("Year categories", "Yes", "Yes", "Yes"),
+                   c("Industry categories", "Yes", "Yes", "Yes")),
+  omit.stat = c("f", "ser"),
+  digits = 4,
+  no.space = TRUE,
+  font.size = "small",
+  table.placement = "H",
+  notes = "Ordinary OLS standard errors are in parentheses.",
+  notes.append = TRUE
+)
+```
+
+Table 7 shows a positive patent coefficient in all three H2 models. It is 0.000819 in Model 1 and 0.000581 in the full model. The full-model p-value is below 0.001. Its 95 percent confidence interval remains above zero.
+
+An additional 10 patents are associated with 0.58 percentage points in fitted market-adjusted return. The adjusted R2 increases across the three models and reaches 0.041 in the full model.
+
+## Coefficient size and uncertainty
+
+```{r}
+kable(
+  main_result,
+  col.names = c("Relationship", "Coefficient", "95% lower", "95% upper", "p-value"),
+  digits = 4,
+  booktabs = TRUE,
+  caption = "Main coefficients and ordinary OLS confidence intervals"
+) %>%
+  column_spec(1, width = "5.6cm") %>%
+  kable_styling(latex_options = "hold_position", font_size = 9)
+```
+
+Once the coefficients are converted into actual units, the two results become easier to understand. Holding other factors constant, companies with a $10 million difference in R&D spending in the previous year are expected to have a difference of approximately 1.16 patents in the following year. For stock returns, the market-adjusted returns estimated by the model are approximately 0.58 percentage points higher for every additional 10 patents. Based on the 95% confidence interval from an ordinary OLS regression, this estimated return difference is approximately 0.3 to 0.9 percentage points.This indicates that the specific magnitude of the positive relationship remains somewhat uncertain.
+
+```{r, fig.height=3.2, fig.cap="Patent coefficients across the three H2 models"}
+ggplot(coefficient_plot, aes(x = Model, y = estimate)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.15) +
+  geom_point(size = 2.4, color = "#235789") +
+  coord_flip() +
+  labs(x = NULL, y = "Coefficient")
+```
+
+In the figure, the model that only controls for the year and industry almost overlaps with the model that includes R&D intensity, indicating that considering R&D intensity alone has little impact on the estimation results. The estimate moved closer to zero once the full set of firm characteristics was included. All three confidence intervals remained above zero, although the size of the estimated association depended on which controls were included.
+
+## Regression diagnostics
+
+The diagnostic numbers compare the fitting values and residuals of the two complete models. The residual is the observed result minus its fitting value.
+
+```{r input-residual-plot, fig.height=2.6, fig.cap="Residuals from the full research-spending model"}
+ggplot(rd_diag, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.12, size = 0.7, color = "#235789") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(x = "Fitted patent count", y = "Residual")
+```
+
+The actual number of patents for most companies also tends to be at a low level when the model predicts a low number of patents. As the projected number of patents increases, the gap between the actual and projected values gradually widens. In other words, the actual number of patents they end up with could differ significantly even if a model estimates a similarly high number of patents for two companies.
+
+After establishing how accurately R&D investment can estimate the number of patents, we wanted to determine how accurately the model could estimate stock returns.
+
+```{r, fig.height=2.6, fig.cap="Residuals from the full stock-return model"}
+ggplot(ret_diag, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.12, size = 0.7, color = "#235789") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(x = "Fitted market-adjusted return", y = "Residual")
+```
+
+For many companies, an expected market-adjusted return near zero implies that the model anticipates their performance will be close to that of the market. However, this figure showed that some of these companies have significantly outperformed the market, while others have significantly underperformed. This is consistent with the results in Table 7: the complete model can identify the average relationship between patents and revenue, but the adjusted R² is only about 4.1%. Most of the variation in market-adjusted returns across firm-years remains unexplained.
+
+```{r fig.height=3.7, fig.cap="Normal Q-Q plots for the two full models"}
+par(mfrow = c(1, 2), mar = c(4, 4, 2.5, 1))
+plot(rd2, which = 2, caption = "R&D-patent model", id.n = 0)
+plot(ret3, which = 2, caption = "Return model", id.n = 0)
+par(mfrow = c(1, 1))
+```
+
+If the model's prediction errors are close to a normal distribution, the points in the plot should roughly follow the reference line. In both plots, especially in the patent one, the dots move away from the line at both ends. This indicates that for some companies, the actual results differ significantly from the model estimates. Also, given the observation in figure 6 that the error increases as the predicted number of patents rises, one should exercise caution when interpreting the confidence intervals and significance levels reported by standard OLS.
+
+## Patent group comparisons
+
+```{r}
+kable(
+  patent_binary,
+  col.names = c(
+    "Patent status", "N", "Mean patents", "Median patents",
+    "Mean MAR (%)", "Median MAR (%)", "SD MAR (%)"
+  ),
+  digits = c(0, 0, 1, 1, 2, 2, 2),
+  booktabs = TRUE,
+  caption = "Market-adjusted returns for zero-patent and patent company-years"
+) %>%
+  kable_styling(latex_options = "hold_position", font_size = 8)
+```
+
+Over the next 12 months, firms that received at least one patent beat the market by just 0.54 percentage points on average. Much of the 4.9 percentage point gap between the groups came from the weaker performance of firms with no patents, which trailed the market by an average of 4.35 percentage points. Even so, its median return was 2.40 percentage points below the market. In other words, while the group with patents performed better overall than the group without patents, at least half of the companies underperformed the market in the annual observation.
+
+```{r}
+kable(
+  patent_three,
+  col.names = c(
+    "Annual patent group", "N", "Mean patents", "Median patents",
+    "Mean MAR (%)", "Median MAR (%)", "SD MAR (%)"
+  ),
+  digits = c(0, 0, 1, 1, 2, 2, 2),
+  booktabs = TRUE,
+  caption = "Market-adjusted returns across three annual patent groups"
+) %>%
+  kable_styling(latex_options = "hold_position", font_size = 8)
+```
+
+Among firms that received at least one patent that year, average market-adjusted returns rose from −3.77% in the low-patent group to 0.95% in the middle group and 5.29% in the high-patent group.
+
+That puts the top group 9.06 percentage points ahead of the bottom group. The two groups were also far apart in patent output, averaging about 104 patents at the top and just one at the bottom. Table 7 gives a sense of how much a smaller difference in patent count mattered. After accounting for other firm characteristics, 10 additional patents were associated with a 0.58 percentage point increase in market-adjusted returns over the following year.
+
+# Discussion - What the two questions show
+
+Examining the two sets of results together makes it easier to understand the relationship between R&D investment and the number of patents. A company that invests more resources in research and development will gradually achieve research results in the following years. In our sample, companies with higher R&D spending in a given year typically obtain more patents the following year. This relationship persists even when accounting for differences in company size and industry. Chan, Lakonishok, and Sougiannis (2001) discussed the significance of R&D expenditures from the perspective of corporate valuation. Our results offer a different perspective, showing that some of the activities reflected in R&D expenditures can be observed in the patents subsequently obtained.
+
+Looking beyond patents, the results seems to be less straightforward. A company obtaining many patents may indicate that it is developing new products or improving production processes. However, whether shareholders can reap higher returns as a result also depends on how high their expectations for these outcomes already were. In our sample, companies with more patents subsequently performed better on average. Moreover, this relationship persists even after accounting for R&D intensity, scale, and profitability. This shows that even knowing how much a company spends on R&D and how many patents it has actually obtained can still provide some information for judging its subsequent stock performance.
+
+However, such information is of limited use when it comes to evaluating an individual company. A highly telling result is that companies with patents, as a group, perform better on average than companies without patents. But within the group of companies holding patents, at least half still underperformed the market in terms of annual performance. Therefore, we can say that the number of patents helps in understanding the differences in average returns among different companies. As for whether investors have underestimated innovation activities and which company's patents will ultimately bring returns to shareholders, the current results are insufficient to make a judgment.
+
+# Limitations
+
+## Sample coverage
+
+Stock return analysis covers only those companies that can be matched to an appropriate stock and for which financial and earnings data are sufficiently complete. Out of the 24,356 annual company records successfully matched with stocks, 11,021 remained following a subsequent screening process. The sample size has shrunk by more than half. If the excluded companies have systematic differences from the retained companies in terms of R&D disclosures or stock performance, the final estimate may also be affected. In short, the conclusions of this paper are better suited for understanding the companies within the sample. This approach should be applied with caution when it is extended to other publicly traded U.S. companies.
+
+## Patent measurement
+
+While the number of patents is easy to compare, the significance of individual patents can vary greatly. One patent may support a company’s core product while another may only involve minor improvements. Both are counted as one patent in the statistics. In addition, companies that do not have a matching patent will have their annual record recorded as zero. Therefore, "zero patents" in this context more precisely means that no patents attributable to the company have been observed in the database. There are similar limitations in terms of timing: patents approved this year may stem from projects initiated several years ago. Therefore, the fact that R&D expenditure in a given year is associated with the number of patents in the following year does not imply that these patents were all generated by the investment made in the preceding year.
+
+## Return measurement and research design
+
+This article measures the extent to which a stock outperforms or underperforms the market by subtracting the market return over the same period from the stock's holding-period return. Even after accounting for the overall market's gains or losses, individual companies may still be exposed to different risks. For example, if a company with a large number of patents is inherently riskier, then its higher average returns may partly be compensation for the risk taken by investors. Existing analyses are unable to distinguish this portion of the returns from the information contained within the patent itself, so it is impossible to conclude that the market has underestimated these companies based solely on a positive relationship.
+
+# Conclusion
+
+This report asks whether prior R&D is related to later patent output and whether patent output is related to future market-adjusted returns. The analysis includes both patent and non-patent company-years.
+
+The H1 coefficient is positive and statistically significant at the 5 percent level. Firms with more prior R&D spending tend to receive more observed patents after the controls are included.
+
+The H2 coefficient is positive and statistically significant at the 5 percent level.
+
+Together, the findings show that innovation input is related to measurable innovation output and that patent output contains information associated with future shareholder returns. The results support both H1 and H2 and demonstrate the value of combining patent, accounting, and stock-return data in the study of corporate innovation.
+
+\newpage
+
+# References
+```{=latex}
+\begin{list}{}{%
+  \setlength{\leftmargin}{0.5in}%
+  \setlength{\itemindent}{-0.5in}%
+  \setlength{\labelwidth}{0pt}%
+  \setlength{\labelsep}{0pt}%
+}
+
+\item Chan, L. K. C., Lakonishok, J., \& Sougiannis, T. (2001).
+The stock market valuation of research and development expenditures.
+\textit{The Journal of Finance, 56}(6), 2431--2456.
+\url{https://doi.org/10.1111/0022-1082.00411}
+
+\item Cohen, L., Diether, K., \& Malloy, C. (2013).
+Misvaluing innovation.
+\textit{The Review of Financial Studies, 26}(3), 635--666.
+\url{https://doi.org/10.1093/rfs/hhs183}
+
+\item Griliches, Z. (1990).
+Patent statistics as economic indicators: A survey.
+\textit{Journal of Economic Literature, 28}(4), 1661--1707.
+
+\item Hall, B. H., Griliches, Z., \& Hausman, J. A. (1986).
+Patents and R and D: Is there a lag?
+\textit{International Economic Review, 27}(2), 265--283.
+\url{https://doi.org/10.2307/2526504}
+
+\item Hirshleifer, D., Hsu, P.-H., \& Li, D. (2013).
+Innovative efficiency and stock returns.
+\textit{Journal of Financial Economics, 107}(3), 632--654.
+\url{https://doi.org/10.1016/j.jfineco.2012.09.011}
+
+\item Hirshleifer, D., Hsu, P.-H., \& Li, D. (2018).
+Innovative originality, profitability, and stock returns.
+\textit{The Review of Financial Studies, 31}(7), 2553--2605.
+\url{https://doi.org/10.1093/rfs/hhx101}
+
+\end{list}
+```
+
+
+
+
+
+
